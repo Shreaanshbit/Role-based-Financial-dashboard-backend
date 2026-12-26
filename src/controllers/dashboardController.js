@@ -2,104 +2,161 @@ const FinancialRecord = require("../models/FinancialRecord");
 const User = require("../models/User");
 const mongoose = require("mongoose");
 
-/*provides the basic dashboard with total income and expenses also includes category wise breakdown, 
- recent transactions and insights on the user's spending trends, mainly for a viewer to check their own spendings */ 
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+const getRecordAnalytics = async (match) => {
+  const [result] = await FinancialRecord.aggregate([
+    { $match: match },
+    { $sort: { createdAt: -1 } },
+    {
+      $facet: {
+        totals: [
+          {
+            $group: {
+              _id: null,
+              totalIncome: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "income"] }, "$amount", 0]
+                }
+              },
+              totalExpense: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "expense"] }, "$amount", 0]
+                }
+              },
+              recordCount: { $sum: 1 }
+            }
+          }
+        ],
+        categories: [
+          {
+            $group: {
+              _id: "$category",
+              income: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "income"] }, "$amount", 0]
+                }
+              },
+              expense: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "expense"] }, "$amount", 0]
+                }
+              },
+              total: { $sum: "$amount" }
+            }
+          },
+          {
+            $project: {
+              _id: 0,
+              category: "$_id",
+              income: 1,
+              expense: 1,
+              total: 1
+            }
+          },
+          { $sort: { total: -1, category: 1 } }
+        ],
+        monthly: [
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m",
+                  date: "$date",
+                  timezone: timeZone
+                }
+              },
+              income: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "income"] }, "$amount", 0]
+                }
+              },
+              expense: {
+                $sum: {
+                  $cond: [{ $eq: ["$type", "expense"] }, "$amount", 0]
+                }
+              }
+            }
+          },
+          {
+            $project: {
+              _id: 0,
+              month: "$_id",
+              income: 1,
+              expense: 1
+            }
+          },
+          { $sort: { month: 1 } }
+        ],
+        recentActivity: [{ $limit: 5 }],
+        highestIncome: [
+          { $match: { type: "income" } },
+          { $sort: { amount: -1, createdAt: -1 } },
+          { $limit: 1 }
+        ],
+        highestExpense: [
+          { $match: { type: "expense" } },
+          { $sort: { amount: -1, createdAt: -1 } },
+          { $limit: 1 }
+        ]
+      }
+    }
+  ]);
+
+  const totals = result.totals[0] || {
+    totalIncome: 0,
+    totalExpense: 0,
+    recordCount: 0
+  };
+  const categoryBreakdown = result.categories;
+
+  return {
+    totalIncome: totals.totalIncome,
+    totalExpense: totals.totalExpense,
+    recordCount: totals.recordCount,
+    categoryBreakdown,
+    monthlyTrends: result.monthly,
+    recentActivity: result.recentActivity,
+    highestIncome: result.highestIncome[0] || null,
+    highestExpense: result.highestExpense[0] || null,
+    topCategory: categoryBreakdown[0] || null
+  };
+};
+
+const populateAnalyticsRecords = async (analytics) => {
+  const records = [
+    ...analytics.recentActivity,
+    analytics.highestIncome,
+    analytics.highestExpense
+  ].filter(Boolean);
+
+  await FinancialRecord.populate(records, {
+    path: "createdBy",
+    select: "name email"
+  });
+};
+
 const getSummary = async (req, res) => {
   try {
-    let match = {};
-
-    if (req.user.role === "viewer") {
-      match.createdBy = req.user._id;
-    }
-
-    const records = await FinancialRecord.find(match).sort({ createdAt: -1 });
-
-    let totalIncome = 0;
-    let totalExpense = 0;
-    let highestIncome = null;
-    let highestExpense = null;
-
-    const categoryMap = {};
-    const monthlyMap = {};
-
-    records.forEach((record) => {
-      if (record.type === "income") {
-        totalIncome += record.amount;
-
-        if (!highestIncome || record.amount > highestIncome.amount) {
-          highestIncome = record;
-        }
-      } else {
-        totalExpense += record.amount;
-
-        if (!highestExpense || record.amount > highestExpense.amount) {
-          highestExpense = record;
-        }
-      }
-
-      if (!categoryMap[record.category]) {
-        categoryMap[record.category] = {
-          category: record.category,
-          income: 0,
-          expense: 0,
-          total: 0
-        };
-      }
-
-      if (record.type === "income") {
-        categoryMap[record.category].income += record.amount;
-      } else {
-        categoryMap[record.category].expense += record.amount;
-      }
-
-      categoryMap[record.category].total += record.amount;
-
-      const recordDate = new Date(record.date);
-      const month = `${recordDate.getFullYear()}-${String(recordDate.getMonth() + 1).padStart(2, "0")}`;
-
-      if (!monthlyMap[month]) {
-        monthlyMap[month] = {
-          month,
-          income: 0,
-          expense: 0
-        };
-      }
-
-      if (record.type === "income") {
-        monthlyMap[month].income += record.amount;
-      } else {
-        monthlyMap[month].expense += record.amount;
-      }
-    });
-
-    const balance = totalIncome - totalExpense;
-
-    const categoryBreakdown = Object.values(categoryMap).sort(
-      (a, b) => b.total - a.total
-    );
-
-    const monthlyTrends = Object.values(monthlyMap).sort((a, b) =>
-      a.month.localeCompare(b.month)
-    );
-
-    const recent = records.slice(0, 5);
-
-    const topCategory = categoryBreakdown.length > 0 ? categoryBreakdown[0] : null;
+    const match = req.user.role === "viewer"
+      ? { createdBy: req.user._id }
+      : {};
+    const analytics = await getRecordAnalytics(match);
 
     res.json({
       summary: {
-        totalIncome,
-        totalExpense,
-        balance,
-        recordCount: records.length
+        totalIncome: analytics.totalIncome,
+        totalExpense: analytics.totalExpense,
+        balance: analytics.totalIncome - analytics.totalExpense,
+        recordCount: analytics.recordCount
       },
-      categoryBreakdown,
-      monthlyTrends,
-      recent,
+      categoryBreakdown: analytics.categoryBreakdown,
+      monthlyTrends: analytics.monthlyTrends,
+      recent: analytics.recentActivity,
       insights: {
-        highestIncome,
-        highestExpense,
-        topCategory
+        highestIncome: analytics.highestIncome,
+        highestExpense: analytics.highestExpense,
+        topCategory: analytics.topCategory
       }
     });
   } catch (error) {
@@ -107,103 +164,29 @@ const getSummary = async (req, res) => {
   }
 };
 
-/* gives a global overview dashboard for the admin and analyst to check the total users registered and the total transactions being done on the application */
 const getOverview = async (req, res) => {
   try {
-    const totalUsers = await User.countDocuments();
-    const totalRecords = await FinancialRecord.countDocuments();
-
-    const records = await FinancialRecord.find()
-      .populate("createdBy", "name email")
-      .sort({ createdAt: -1 });
-
-    let totalIncome = 0;
-    let totalExpense = 0;
-    let highestIncome = null;
-    let highestExpense = null;
-
-    const categoryMap = {};
-    const monthlyMap = {};
-
-    records.forEach((record) => {
-      if (record.type === "income") {
-        totalIncome += record.amount;
-
-        if (!highestIncome || record.amount > highestIncome.amount) {
-          highestIncome = record;
-        }
-      } else {
-        totalExpense += record.amount;
-
-        if (!highestExpense || record.amount > highestExpense.amount) {
-          highestExpense = record;
-        }
-      }
-
-      if (!categoryMap[record.category]) {
-        categoryMap[record.category] = {
-          category: record.category,
-          income: 0,
-          expense: 0,
-          total: 0
-        };
-      }
-
-      if (record.type === "income") {
-        categoryMap[record.category].income += record.amount;
-      } else {
-        categoryMap[record.category].expense += record.amount;
-      }
-
-      categoryMap[record.category].total += record.amount;
-
-      const recordDate = new Date(record.date);
-      const month = `${recordDate.getFullYear()}-${String(recordDate.getMonth() + 1).padStart(2, "0")}`;
-
-      if (!monthlyMap[month]) {
-        monthlyMap[month] = {
-          month,
-          income: 0,
-          expense: 0
-        };
-      }
-
-      if (record.type === "income") {
-        monthlyMap[month].income += record.amount;
-      } else {
-        monthlyMap[month].expense += record.amount;
-      }
-    });
-
-    const netBalance = totalIncome - totalExpense;
-
-    const categoryBreakdown = Object.values(categoryMap).sort(
-      (a, b) => b.total - a.total
-    );
-
-    const monthlyTrends = Object.values(monthlyMap).sort((a, b) =>
-      a.month.localeCompare(b.month)
-    );
-
-    const recentActivity = records.slice(0, 5);
-
-    const topCategory = categoryBreakdown.length > 0 ? categoryBreakdown[0] : null;
+    const [totalUsers, analytics] = await Promise.all([
+      User.countDocuments(),
+      getRecordAnalytics({})
+    ]);
+    await populateAnalyticsRecords(analytics);
 
     res.json({
       summary: {
         totalUsers,
-        totalRecords,
-        totalIncome,
-        totalExpense,
-        netBalance
+        totalRecords: analytics.recordCount,
+        totalIncome: analytics.totalIncome,
+        totalExpense: analytics.totalExpense,
+        netBalance: analytics.totalIncome - analytics.totalExpense
       },
-      categoryBreakdown,
-      monthlyTrends,
-      recentActivity,
+      categoryBreakdown: analytics.categoryBreakdown,
+      monthlyTrends: analytics.monthlyTrends,
+      recentActivity: analytics.recentActivity,
       insights: {
-        highestIncome,
-        highestExpense,
-        topCategory
+        highestIncome: analytics.highestIncome,
+        highestExpense: analytics.highestExpense,
+        topCategory: analytics.topCategory
       }
     });
   } catch (error) {
@@ -211,37 +194,64 @@ const getOverview = async (req, res) => {
   }
 };
 
-/*returns an overview dashboard for admin and analyst to check per user spending and over all analytics for per user */
 const getUsersOverview = async (req, res) => {
   try {
-    const users = await User.find().select("name email");
-
-    const overview = [];
-
-    for (const user of users) {
-      const records = await FinancialRecord.find({ createdBy: user._id });
-
-      let totalIncome = 0;
-      let totalExpense = 0;
-
-      records.forEach((record) => {
-        if (record.type === "income") {
-          totalIncome += record.amount;
-        } else {
-          totalExpense += record.amount;
+    const overview = await User.aggregate([
+      { $project: { name: 1, email: 1 } },
+      {
+        $lookup: {
+          from: FinancialRecord.collection.name,
+          localField: "_id",
+          foreignField: "createdBy",
+          pipeline: [
+            {
+              $group: {
+                _id: null,
+                totalIncome: {
+                  $sum: {
+                    $cond: [{ $eq: ["$type", "income"] }, "$amount", 0]
+                  }
+                },
+                totalExpense: {
+                  $sum: {
+                    $cond: [{ $eq: ["$type", "expense"] }, "$amount", 0]
+                  }
+                },
+                recordCount: { $sum: 1 }
+              }
+            }
+          ],
+          as: "recordStats"
         }
-      });
-
-      overview.push({
-        userId: user._id,
-        name: user.name,
-        email: user.email,
-        totalIncome,
-        totalExpense,
-        balance: totalIncome - totalExpense,
-        recordCount: records.length
-      });
-    }
+      },
+      {
+        $set: {
+          recordStats: {
+            $ifNull: [
+              { $arrayElemAt: ["$recordStats", 0] },
+              { totalIncome: 0, totalExpense: 0, recordCount: 0 }
+            ]
+          }
+        }
+      },
+      {
+        $project: {
+          _id: 0,
+          userId: "$_id",
+          name: 1,
+          email: 1,
+          totalIncome: "$recordStats.totalIncome",
+          totalExpense: "$recordStats.totalExpense",
+          balance: {
+            $subtract: [
+              "$recordStats.totalIncome",
+              "$recordStats.totalExpense"
+            ]
+          },
+          recordCount: "$recordStats.recordCount"
+        }
+      }
+    ]);
 
     res.json(overview);
   } catch (error) {
@@ -249,7 +259,6 @@ const getUsersOverview = async (req, res) => {
   }
 };
 
-/*return a dashboard for a specific user searched using userId and provide all their transaction data and analytics  */
 const getUserDashboardById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -264,77 +273,7 @@ const getUserDashboardById = async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
-    const records = await FinancialRecord.find({ createdBy: id }).sort({ createdAt: -1 });
-
-    let totalIncome = 0;
-    let totalExpense = 0;
-    let highestIncome = null;
-    let highestExpense = null;
-
-    const categoryMap = {};
-    const monthlyMap = {};
-
-    records.forEach((record) => {
-      if (record.type === "income") {
-        totalIncome += record.amount;
-
-        if (!highestIncome || record.amount > highestIncome.amount) {
-          highestIncome = record;
-        }
-      } else {
-        totalExpense += record.amount;
-
-        if (!highestExpense || record.amount > highestExpense.amount) {
-          highestExpense = record;
-        }
-      }
-
-      if (!categoryMap[record.category]) {
-        categoryMap[record.category] = {
-          category: record.category,
-          income: 0,
-          expense: 0,
-          total: 0
-        };
-      }
-
-      if (record.type === "income") {
-        categoryMap[record.category].income += record.amount;
-      } else {
-        categoryMap[record.category].expense += record.amount;
-      }
-
-      categoryMap[record.category].total += record.amount;
-
-      const recordDate = new Date(record.date);
-      const month = `${recordDate.getFullYear()}-${String(recordDate.getMonth() + 1).padStart(2, "0")}`;
-
-      if (!monthlyMap[month]) {
-        monthlyMap[month] = {
-          month,
-          income: 0,
-          expense: 0
-        };
-      }
-
-      if (record.type === "income") {
-        monthlyMap[month].income += record.amount;
-      } else {
-        monthlyMap[month].expense += record.amount;
-      }
-    });
-
-    const categoryBreakdown = Object.values(categoryMap).sort(
-      (a, b) => b.total - a.total
-    );
-
-    const monthlyTrends = Object.values(monthlyMap).sort((a, b) =>
-      a.month.localeCompare(b.month)
-    );
-
-    const recentActivity = records.slice(0, 5);
-
-    const topCategory = categoryBreakdown.length > 0 ? categoryBreakdown[0] : null;
+    const analytics = await getRecordAnalytics({ createdBy: user._id });
 
     res.json({
       user: {
@@ -344,18 +283,18 @@ const getUserDashboardById = async (req, res) => {
         role: user.role
       },
       summary: {
-        totalIncome,
-        totalExpense,
-        balance: totalIncome - totalExpense,
-        recordCount: records.length
+        totalIncome: analytics.totalIncome,
+        totalExpense: analytics.totalExpense,
+        balance: analytics.totalIncome - analytics.totalExpense,
+        recordCount: analytics.recordCount
       },
-      categoryBreakdown,
-      monthlyTrends,
-      recentActivity,
+      categoryBreakdown: analytics.categoryBreakdown,
+      monthlyTrends: analytics.monthlyTrends,
+      recentActivity: analytics.recentActivity,
       insights: {
-        highestIncome,
-        highestExpense,
-        topCategory
+        highestIncome: analytics.highestIncome,
+        highestExpense: analytics.highestExpense,
+        topCategory: analytics.topCategory
       }
     });
   } catch (error) {

@@ -34,4 +34,6 @@ const financialRecordSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+financialRecordSchema.index({ createdBy: 1, createdAt: -1 });
+
 module.exports = mongoose.model("FinancialRecord", financialRecordSchema);

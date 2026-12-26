@@ -69,8 +69,32 @@ const createRecord = async (req, res) => {
 const getRecords = async (req, res) => {
   try {
     const { type, category, startDate, endDate } = req.query;
+    const page = Number(req.query.page === undefined ? 1 : req.query.page);
+    const requestedLimit = Number(req.query.limit === undefined ? 50 : req.query.limit);
 
     let filter = {};
+
+    if (
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      !Number.isSafeInteger(requestedLimit) ||
+      requestedLimit < 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "page and limit must be positive integers"
+      });
+    }
+
+    const limit = Math.min(requestedLimit, 100);
+    const skip = (page - 1) * limit;
+
+    if (!Number.isSafeInteger(skip) || skip > 2147483647) {
+      return res.status(400).json({
+        success: false,
+        message: "page is too large"
+      });
+    }
 
     if (req.user.role === "viewer") {
       filter.createdBy = req.user._id;
@@ -114,13 +138,22 @@ const getRecords = async (req, res) => {
       };
     }
 
-    const records = await FinancialRecord.find(filter)
-      .populate("createdBy", "name email")
-      .sort({ createdAt: -1 });
+    const [records, totalCount] = await Promise.all([
+      FinancialRecord.find(filter)
+        .populate("createdBy", "name email")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      FinancialRecord.countDocuments(filter)
+    ]);
 
     res.json({
       success: true,
       count: records.length,
+      totalCount,
+      page,
+      limit,
+      totalPages: Math.ceil(totalCount / limit),
       records
     });
   } catch (error) {

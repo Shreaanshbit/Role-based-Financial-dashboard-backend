@@ -65,9 +65,10 @@ Inactive users are restricted from logging in and accessing protected APIs.
 
 ### Financial Records
 - `POST /api/records` — Creates a financial record. Accessible by Admin and Viewer.
-- `GET /api/records` — Retrieves records.
+- `GET /api/records` — Retrieves records in pages (`page` defaults to 1; `limit` defaults to 50 and is capped at 100).
   - Viewer: only their own records
   - Analyst/Admin: all records
+  - The response includes the current-page `count`, filtered `totalCount`, `page`, `limit`, and `totalPages`.
 - `PATCH /api/records/:id` — Updates a record. Accessible by Admin and Viewer.
 - `DELETE /api/records/:id` — Deletes a record. Accessible by Admin and Viewer.
 

@@ -88,10 +88,20 @@ const swaggerDocument = {
 
     "/api/records": {
       get: {
-        summary: "Get financial records (self)",
+        summary: "Get visible financial records (paginated)",
         tags: ["Records"],
         security: [{ bearerAuth: [] }],
         parameters: [
+          {
+            name: "page",
+            in: "query",
+            schema: { type: "integer", minimum: 1, default: 1 }
+          },
+          {
+            name: "limit",
+            in: "query",
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 50 }
+          },
           {
             name: "type",
             in: "query",
@@ -114,7 +124,10 @@ const swaggerDocument = {
           }
         ],
         responses: {
-          200: { description: "Records fetched successfully" }
+          200: {
+            description: "Records fetched successfully with count, totalCount, page, limit, and totalPages"
+          },
+          400: { description: "Invalid page, limit, or filter" }
         }
       },
 

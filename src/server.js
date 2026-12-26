@@ -13,7 +13,7 @@ const startServer = async () => {
 
     app.listen(PORT, () => {
       console.log(`Server running on port ${PORT}
-        http://localhost:5000/`);
+        http://localhost:${PORT}/`);
     });
   } catch (error) {
     console.error("Database connection failed:", error.message);
